@@ -1,8 +1,10 @@
+import io
+import threading
 import uuid
 import os
 import re
 from datetime import datetime, timedelta
-from typing import Optional, BinaryIO, List, Dict
+from typing import Any, Optional, BinaryIO, List, Dict, Union
 from urllib.parse import urlparse
 
 from app.core.config import settings
@@ -17,7 +19,25 @@ except Exception:
 	BlobServiceClient = None  # type: ignore
 	ContentSettings = None  # type: ignore
 	AzureNamedKeyCredential = None  # type: ignore
-	ResourceExistsError = Exception  # type: ignore
+
+	class ResourceExistsError(Exception):  # type: ignore[no-redef]
+		"""Stand-in so both backends raise one type when a no-overwrite write collides."""
+
+try:
+	import boto3
+	from botocore.config import Config as _BotoConfig
+	from botocore.exceptions import ClientError as _BotoClientError
+	_BOTO3_AVAILABLE = True
+except Exception:
+	_BOTO3_AVAILABLE = False
+	boto3 = None  # type: ignore
+	_BotoConfig = None  # type: ignore
+
+	class _BotoClientError(Exception):  # type: ignore[no-redef]
+		pass
+
+# Presigned upload links (Azure SAS and R2 presigned PUT) stay valid this long.
+_PRESIGNED_UPLOAD_TTL = timedelta(minutes=60)
 
 
 # Configurator textures: the ONLY content types tbl_part_option_textures allows
@@ -34,8 +54,19 @@ _CONFIGURATOR_TOKEN_MAX = 64
 
 
 class StorageService:
+	"""Object storage behind one interface: Azure Blob (default) or Cloudflare R2.
+
+	Every object is addressed as (container, blob_path). Azure stores it in that
+	container; R2 stores it in the single R2_BUCKET under the key
+	"{container}/{blob_path}". Both are served at
+	"{CDN_BASE_URL}/{container}/{blob_path}", so a file keeps its path across the
+	move and only the host of its URL changes.
+	"""
+
 	def __init__(self) -> None:
 		self._blob_client: Optional[BlobServiceClient] = None
+		self._r2_client: Any = None
+		self._r2_lock = threading.Lock()
 
 	@staticmethod
 	def _sanitize_filename(filename: str) -> str:
@@ -119,11 +150,156 @@ class StorageService:
 			return self._blob_client
 		raise RuntimeError("Azure Storage is not configured. Set AZURE_STORAGE_CONN_STRING or AZURE_STORAGE_ACCOUNT and AZURE_STORAGE_KEY.")
 
+	# ------------------------------------------------------------------ #
+	# Backend seam. Every read, write, delete and upload link goes through
+	# these five methods; nothing else in the app touches a storage SDK.
+	# ------------------------------------------------------------------ #
+	@staticmethod
+	def _use_r2() -> bool:
+		return settings.STORAGE_BACKEND == "r2"
+
+	@staticmethod
+	def _r2_key(container: str, blob_path: str) -> str:
+		return f"{container}/{blob_path}"
+
+	def _get_r2_client(self) -> Any:
+		if not _BOTO3_AVAILABLE:
+			raise RuntimeError("boto3 not available. Ensure boto3 is installed for STORAGE_BACKEND=r2.")
+		if self._r2_client is not None:
+			return self._r2_client
+		with self._r2_lock:
+			if self._r2_client is None:
+				self._r2_client = boto3.client(  # type: ignore[union-attr]
+					"s3",
+					endpoint_url=settings.R2_ENDPOINT,
+					aws_access_key_id=settings.R2_ACCESS_KEY_ID,
+					aws_secret_access_key=settings.R2_SECRET_ACCESS_KEY,
+					region_name="auto",
+					config=_BotoConfig(  # type: ignore[misc]
+						signature_version="s3v4",
+						retries={"max_attempts": 5, "mode": "standard"},
+						max_pool_connections=32,
+						# Send/verify checksums only where the S3 API requires them;
+						# newer botocore defaults are not reliably accepted by R2.
+						request_checksum_calculation="when_required",
+						response_checksum_validation="when_required",
+					),
+				)
+		return self._r2_client
+
+	def _put_blob(
+		self,
+		container: str,
+		blob_path: str,
+		stream: Union[BinaryIO, bytes, bytearray],
+		content_type: Optional[str],
+		*,
+		overwrite: bool = True,
+		cache_control: Optional[str] = None,
+	) -> str:
+		"""Write one object and return its direct URL.
+
+		Azure returns the raw blob URL (rewritten to the CDN in responses). R2's
+		S3 endpoint is private, so R2 returns the public CDN URL instead.
+		``overwrite=False`` raises ResourceExistsError on both backends when the
+		object already exists.
+		"""
+		content_type = content_type or "application/octet-stream"
+		if self._use_r2():
+			client = self._get_r2_client()
+			key = self._r2_key(container, blob_path)
+			extra: Dict[str, str] = {"ContentType": content_type}
+			if cache_control:
+				extra["CacheControl"] = cache_control
+			if overwrite:
+				body = io.BytesIO(stream) if isinstance(stream, (bytes, bytearray)) else stream
+				# Multipart for large GLBs; streams without loading the file at once.
+				client.upload_fileobj(body, settings.R2_BUCKET, key, ExtraArgs=extra)
+			else:
+				body_bytes = bytes(stream) if isinstance(stream, (bytes, bytearray)) else stream.read()
+				try:
+					client.put_object(
+						Bucket=settings.R2_BUCKET, Key=key, Body=body_bytes, IfNoneMatch="*", **extra
+					)
+				except _BotoClientError as exc:
+					code = str(getattr(exc, "response", {}).get("Error", {}).get("Code", ""))
+					if code in ("PreconditionFailed", "412"):
+						raise ResourceExistsError(f"object already exists: {key}") from exc
+					raise
+			return self._cdn_url(container, blob_path)
+
+		client = self._get_blob_service_client()
+		blob_client = client.get_blob_client(container=container, blob=blob_path)
+		settings_obj = ContentSettings(content_type=content_type, cache_control=cache_control)  # type: ignore
+		blob_client.upload_blob(stream, overwrite=overwrite, content_settings=settings_obj)
+		return blob_client.url
+
+	def _direct_url(self, container: str, blob_path: str) -> str:
+		"""The URL _put_blob would return for this object, without writing it."""
+		if self._use_r2():
+			return self._cdn_url(container, blob_path)
+		client = self._get_blob_service_client()
+		return client.get_blob_client(container=container, blob=blob_path).url
+
+	def _get_blob(self, container: str, blob_path: str) -> tuple[bytes, Optional[str]]:
+		"""Read one object. Returns (bytes, content_type)."""
+		if self._use_r2():
+			obj = self._get_r2_client().get_object(
+				Bucket=settings.R2_BUCKET, Key=self._r2_key(container, blob_path)
+			)
+			return obj["Body"].read(), obj.get("ContentType")
+
+		client = self._get_blob_service_client()
+		blob_client = client.get_blob_client(container=container, blob=blob_path)
+		content_bytes = blob_client.download_blob().readall()
+		content_type: Optional[str] = None
+		try:
+			props = blob_client.get_blob_properties()
+			content_type = getattr(getattr(props, "content_settings", None), "content_type", None)  # type: ignore
+		except Exception:
+			pass
+		return content_bytes, content_type
+
+	def _delete_blob(self, container: str, blob_path: str) -> None:
+		"""Delete one object. Raises on failure (Azure: also when missing)."""
+		if self._use_r2():
+			self._get_r2_client().delete_object(
+				Bucket=settings.R2_BUCKET, Key=self._r2_key(container, blob_path)
+			)
+			return
+		client = self._get_blob_service_client()
+		client.get_blob_client(container=container, blob=blob_path).delete_blob()
+
+	def upload_raw_blob(
+		self,
+		container: str,
+		blob_path: str,
+		content_type: Optional[str],
+		stream: Union[BinaryIO, bytes, bytearray],
+	) -> str:
+		"""Write an object at an exact (container, path), overwriting. Returns its direct URL.
+
+		For legacy callers that choose their own path. New code should use one of
+		the purpose-named upload methods below instead.
+		"""
+		return self._put_blob(container, blob_path, stream, content_type, overwrite=True)
+
 	def create_presigned_upload(self, user_id: str, filename: str) -> tuple[str, str]:
 		container = settings.STORAGE_CONTAINER_UPLOADS or "uploads"
 		upload_id = str(uuid.uuid4())
 		blob_path = f"users/{user_id}/uploads/{upload_id}/{self._sanitize_filename(filename)}"
 		cdn_file_url = self._cdn_url(container, blob_path)
+
+		if self._use_r2():
+			# Presigned S3 PUT. Content-Type is deliberately NOT signed: the client
+			# sends its own and R2 stores it. Azure-only headers the client may still
+			# send (x-ms-blob-type) are ignored by R2.
+			upload_url = self._get_r2_client().generate_presigned_url(
+				"put_object",
+				Params={"Bucket": settings.R2_BUCKET, "Key": self._r2_key(container, blob_path)},
+				ExpiresIn=int(_PRESIGNED_UPLOAD_TTL.total_seconds()),
+			)
+			return upload_url, cdn_file_url
 
 		# Build a real SAS URL for PUT to the Azure Blob endpoint
 		client = self._get_blob_service_client()
@@ -136,7 +312,7 @@ class StorageService:
 		except Exception:
 			raise RuntimeError("Azure SDK does not expose SAS helpers. Ensure azure-storage-blob is installed.")
 
-		expiry_time = datetime.utcnow() + timedelta(minutes=60)
+		expiry_time = datetime.utcnow() + _PRESIGNED_UPLOAD_TTL
 		starts_on = datetime.utcnow()
 
 		account_name = getattr(client, "account_name", None)  # type: ignore
@@ -179,30 +355,18 @@ class StorageService:
 
 	def upload_file_content(self, user_id: str, filename: str, content_type: Optional[str], stream: BinaryIO) -> tuple[str, str]:
 		"""Upload file content and return (cdn_url, blob_url)."""
-		client = self._get_blob_service_client()
 		container = settings.STORAGE_CONTAINER_UPLOADS or "uploads"
 		upload_id = str(uuid.uuid4())
 		blob_path = f"users/{user_id}/uploads/{upload_id}/{self._sanitize_filename(filename)}"
-		blob_client = client.get_blob_client(container=container, blob=blob_path)
-		settings_obj = ContentSettings(content_type=content_type or "application/octet-stream")  # type: ignore
-		blob_client.upload_blob(stream, overwrite=True, content_settings=settings_obj)
-
-		cdn_url = self._cdn_url(container, blob_path)
-		blob_url = blob_client.url
-		return cdn_url, blob_url
+		blob_url = self._put_blob(container, blob_path, stream, content_type)
+		return self._cdn_url(container, blob_path), blob_url
 
 	def upload_asset_file(self, user_id: str, asset_id: str, file_extension: str, content_type: Optional[str], stream: BinaryIO) -> tuple[str, str]:
 		"""Upload asset file and return (cdn_url, blob_url)."""
-		client = self._get_blob_service_client()
 		container = settings.STORAGE_CONTAINER_UPLOADS or "uploads"
 		blob_path = f"users/{user_id}/models/{asset_id}.{file_extension}"
-		blob_client = client.get_blob_client(container=container, blob=blob_path)
-		settings_obj = ContentSettings(content_type=content_type or "application/octet-stream")  # type: ignore
-		blob_client.upload_blob(stream, overwrite=True, content_settings=settings_obj)
-
-		cdn_url = self._cdn_url(container, blob_path)
-		blob_url = blob_client.url
-		return cdn_url, blob_url
+		blob_url = self._put_blob(container, blob_path, stream, content_type)
+		return self._cdn_url(container, blob_path), blob_url
 
 	# Raw blob URLs look like https://{account}.blob.core.windows.net/...
 	_BLOB_HOST_SUFFIX = ".blob.core.windows.net"
@@ -237,13 +401,17 @@ class StorageService:
 	def resolve_blob_location(self, file_url: str) -> tuple[str, str]:
 		"""(container, blob_path) for a URL this service can actually read.
 
-		Two accepted forms, and only two:
+		Three accepted forms, and only three:
 
 		  1. ``{CDN_BASE_URL}/{container}/{blob_path}`` — parsed exactly as before,
 		     including its treatment of any query string, so existing callers are
 		     bit-for-bit unaffected.
-		  2. ``https://{account}.blob.core.windows.net/{container}/{blob_path}``
+		  2. ``{legacy CDN base}/{container}/{blob_path}`` for each host listed in
+		     CDN_LEGACY_BASE_URLS (empty by default, so absent unless configured).
+		  3. ``https://{account}.blob.core.windows.net/{container}/{blob_path}``
 		     where ``{account}`` is the account this service holds credentials for.
+		     With STORAGE_BACKEND=r2 that account's files were copied into R2 at
+		     the same path, so the same (container, path) is read from R2.
 
 		A blob URL on ANY OTHER account raises, naming both accounts. That is the
 		point: roughly two thirds of this database's mesh URLs live on storage
@@ -259,6 +427,14 @@ class StorageService:
 			return self._split_container_and_path(
 				file_url[len(cdn_base) + 1:], file_url
 			)
+
+		# A former CDN host (CDN_LEGACY_BASE_URLS). After a storage move the file
+		# sits behind CDN_BASE_URL at the same {container}/{blob_path}.
+		for legacy_base in settings.legacy_cdn_base_urls():
+			if file_url.startswith(f"{legacy_base}/"):
+				return self._split_container_and_path(
+					file_url[len(legacy_base) + 1:], file_url
+				)
 
 		parsed = urlparse(file_url)
 		host = (parsed.netloc or "").lower()
@@ -299,17 +475,7 @@ class StorageService:
 		neither form.
 		"""
 		container, blob_path = self.resolve_blob_location(file_url)
-
-		client = self._get_blob_service_client()
-		blob_client = client.get_blob_client(container=container, blob=blob_path)
-		downloader = blob_client.download_blob()
-		content_bytes = downloader.readall()
-		content_type: Optional[str] = None
-		try:
-			props = blob_client.get_blob_properties()
-			content_type = getattr(getattr(props, "content_settings", None), "content_type", None)  # type: ignore
-		except Exception:
-			pass
+		content_bytes, content_type = self._get_blob(container, blob_path)
 		filename = os.path.basename(blob_path)
 		return content_bytes, content_type, filename
 
@@ -324,7 +490,6 @@ class StorageService:
 		Returns:
 			Tuple of (cdn_urls, blob_urls, asset_url_without_extension)
 		"""
-		client = self._get_blob_service_client()
 		container = settings.STORAGE_CONTAINER_UPLOADS or "uploads"
 		upload_id = str(uuid.uuid4())
 
@@ -335,16 +500,11 @@ class StorageService:
 		blob_urls = []
 		for file_info in files:
 			extension = file_info['extension']
-			content_type = file_info['content_type']
-			stream = file_info['stream']
-
 			blob_path = f"users/{user_id}/uploads/{upload_id}/{sanitized_base}.{extension}"
-			blob_client = client.get_blob_client(container=container, blob=blob_path)
-			settings_obj = ContentSettings(content_type=content_type or "application/octet-stream")  # type: ignore
-			blob_client.upload_blob(stream, overwrite=True, content_settings=settings_obj)
-
+			blob_urls.append(
+				self._put_blob(container, blob_path, file_info['stream'], file_info['content_type'])
+			)
 			cdn_urls.append(self._cdn_url(container, blob_path))
-			blob_urls.append(blob_client.url)
 
 		# Base URL for the asset (no extension) — same container + path prefix
 		asset_url_base = self._cdn_url(container, f"users/{user_id}/uploads/{upload_id}/{sanitized_base}")
@@ -363,23 +523,17 @@ class StorageService:
 		Returns:
 			Tuple of (cdn_urls, blob_urls, asset_url_without_extension)
 		"""
-		client = self._get_blob_service_client()
 		container = settings.STORAGE_CONTAINER_UPLOADS or "uploads"
 
 		cdn_urls = []
 		blob_urls = []
 		for file_info in files:
 			extension = file_info['extension']
-			content_type = file_info['content_type']
-			stream = file_info['stream']
-
 			blob_path = f"users/{user_id}/models/{asset_id}_{base_name}.{extension}"
-			blob_client = client.get_blob_client(container=container, blob=blob_path)
-			settings_obj = ContentSettings(content_type=content_type or "application/octet-stream")  # type: ignore
-			blob_client.upload_blob(stream, overwrite=True, content_settings=settings_obj)
-
+			blob_urls.append(
+				self._put_blob(container, blob_path, file_info['stream'], file_info['content_type'])
+			)
 			cdn_urls.append(self._cdn_url(container, blob_path))
-			blob_urls.append(blob_client.url)
 
 		asset_url_base = self._cdn_url(container, f"users/{user_id}/models/{asset_id}_{base_name}")
 
@@ -404,17 +558,17 @@ class StorageService:
 		cacheable forever, because a different colour always yields a different
 		hash and therefore a different URL.
 		"""
-		client = self._get_blob_service_client()
 		container = settings.STORAGE_CONTAINER_UPLOADS or "uploads"
 		blob_path = f"products/{product_id}/variants/{config_hash}.{extension.lstrip('.')}"
-		blob_client = client.get_blob_client(container=container, blob=blob_path)
-		settings_obj = ContentSettings(  # type: ignore
-			content_type=content_type or "model/gltf-binary",
+		blob_url = self._put_blob(
+			container,
+			blob_path,
+			stream,
+			content_type or "model/gltf-binary",
 			# Immutable: the hash in the path changes whenever the bytes would.
 			cache_control="public, max-age=31536000, immutable",
 		)
-		blob_client.upload_blob(stream, overwrite=True, content_settings=settings_obj)
-		return self._cdn_url(container, blob_path), blob_client.url
+		return self._cdn_url(container, blob_path), blob_url
 
 	@staticmethod
 	def _configurator_path_token(value: str, label: str) -> str:
@@ -502,24 +656,23 @@ class StorageService:
 			f"/{material_index}-{hash_token}.{extension}"
 		)
 
-		client = self._get_blob_service_client()
 		container = settings.STORAGE_CONTAINER_UPLOADS or "uploads"
-		blob_client = client.get_blob_client(container=container, blob=blob_path)
-		settings_obj = ContentSettings(  # type: ignore
-			content_type=content_type,
-			# Immutable: recipe_hash in the path changes whenever the bytes would.
-			cache_control="public, max-age=31536000, immutable",
-		)
 		try:
-			blob_client.upload_blob(
-				stream, overwrite=False, content_settings=settings_obj
+			blob_url = self._put_blob(
+				container,
+				blob_path,
+				stream,
+				content_type,
+				overwrite=False,
+				# Immutable: recipe_hash in the path changes whenever the bytes would.
+				cache_control="public, max-age=31536000, immutable",
 			)
 		except ResourceExistsError:
 			# Already stored by an earlier bake of this exact recipe. Nothing to
 			# do, and deliberately NOT an error: re-baking must be idempotent.
-			pass
+			blob_url = self._direct_url(container, blob_path)
 
-		return self._cdn_url(container, blob_path), blob_client.url
+		return self._cdn_url(container, blob_path), blob_url
 
 	def delete_blob_by_cdn_url(self, file_url: str) -> bool:
 		"""Delete a blob by CDN or same-account blob URL. False if not deleted.
@@ -541,8 +694,7 @@ class StorageService:
 			return False
 
 		try:
-			client = self._get_blob_service_client()
-			client.get_blob_client(container=container, blob=blob_path).delete_blob()
+			self._delete_blob(container, blob_path)
 			return True
 		except Exception:
 			return False
@@ -553,15 +705,10 @@ class StorageService:
 
 	def upload_product_image(self, user_id: str, product_id: str, filename: str, content_type: Optional[str], stream: BinaryIO) -> tuple[str, str]:
 		"""Upload product image. Returns (cdn_url, blob_url)."""
-		client = self._get_blob_service_client()
 		container = self._media_container()
 		blob_path = f"{user_id}/{product_id}/{self._sanitize_filename(filename)}"
-		blob_client = client.get_blob_client(container=container, blob=blob_path)
-		settings_obj = ContentSettings(content_type=content_type or "application/octet-stream")  # type: ignore
-		blob_client.upload_blob(stream, overwrite=True, content_settings=settings_obj)
-		cdn_url = self._cdn_url(container, blob_path)
-		blob_url = blob_client.url
-		return cdn_url, blob_url
+		blob_url = self._put_blob(container, blob_path, stream, content_type)
+		return self._cdn_url(container, blob_path), blob_url
 
 	def upload_model_variant_file(
 		self,
@@ -591,28 +738,20 @@ class StorageService:
 				raise ValueError(f"Model variant {label} is not a UUID: {value!r}") from exc
 		user_token, product_token, variant_token = tokens
 
-		client = self._get_blob_service_client()
 		container = self._media_container()
 		blob_path = (
 			f"{user_token}/{product_token}/model-variants/{variant_token}/"
 			f"{self._sanitize_filename(filename)}"
 		)
-		blob_client = client.get_blob_client(container=container, blob=blob_path)
-		settings_obj = ContentSettings(content_type=content_type or "application/octet-stream")  # type: ignore
-		blob_client.upload_blob(stream, overwrite=False, content_settings=settings_obj)
-		return self._cdn_url(container, blob_path), blob_client.url
+		blob_url = self._put_blob(container, blob_path, stream, content_type, overwrite=False)
+		return self._cdn_url(container, blob_path), blob_url
 
 	def upload_background_image(self, user_id: str, product_id: str, filename: str, content_type: Optional[str], stream: BinaryIO) -> tuple[str, str]:
 		"""Upload background image. Returns (cdn_url, blob_url)."""
-		client = self._get_blob_service_client()
 		container = self._media_container()
 		blob_path = f"{user_id}/{product_id}/backgrounds/{self._sanitize_filename(filename)}"
-		blob_client = client.get_blob_client(container=container, blob=blob_path)
-		settings_obj = ContentSettings(content_type=content_type or "application/octet-stream")  # type: ignore
-		blob_client.upload_blob(stream, overwrite=True, content_settings=settings_obj)
-		cdn_url = self._cdn_url(container, blob_path)
-		blob_url = blob_client.url
-		return cdn_url, blob_url
+		blob_url = self._put_blob(container, blob_path, stream, content_type)
+		return self._cdn_url(container, blob_path), blob_url
 
 
 storage_service = StorageService()

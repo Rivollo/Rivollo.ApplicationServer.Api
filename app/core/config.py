@@ -99,8 +99,24 @@ class Settings(BaseSettings):
 	# Frontend base URL (used in email links)
 	FRONTEND_URL: str = Field(default="http://localhost:3000")
 
-	# Storage / CDN — set CDN_BASE_URL to your Azure CDN / Front Door hostname (no trailing slash)
+	# Storage / CDN — CDN_BASE_URL is the public base every stored file URL is built on
+	# (no trailing slash). Azure: the Front Door hostname. R2: the bucket's custom domain.
 	CDN_BASE_URL: str = Field(default="")
+
+	# Which object store the app reads and writes: "azure" (default) or "r2".
+	# Either way an object lives at "{container}/{blob_path}" behind CDN_BASE_URL, so
+	# switching backend changes only the host of a file URL, never its path.
+	STORAGE_BACKEND: str = Field(default="azure")
+	# Cloudflare R2 (S3 API). Required only when STORAGE_BACKEND=r2. The containers
+	# become key prefixes inside the one bucket: R2 key = "{container}/{blob_path}".
+	R2_ENDPOINT: str = Field(default="")  # https://<account_id>.r2.cloudflarestorage.com
+	R2_BUCKET: str = Field(default="")
+	R2_ACCESS_KEY_ID: str = Field(default="")
+	R2_SECRET_ACCESS_KEY: str = Field(default="")
+	# Former CDN hosts (e.g. the Azure Front Door hostname) whose files now live behind
+	# CDN_BASE_URL at the same path. Comma-separated. Response bodies have these rewritten
+	# to CDN_BASE_URL, and the storage service reads/deletes files addressed by them.
+	CDN_LEGACY_BASE_URLS: str = Field(default="")
 	STORAGE_CONTAINER_UPLOADS: str = Field(default="uploads")
 	STORAGE_CONTAINER_MEDIA: str = Field(default="")  # product/background images; falls back to STORAGE_CONTAINER_UPLOADS
 	AZURE_STORAGE_ACCOUNT: str = Field(default="")
@@ -129,16 +145,47 @@ class Settings(BaseSettings):
 					return self
 		return self
 
-	def all_blob_base_urls(self) -> list[str]:
-		"""Return every blob base URL that should be rewritten to the CDN URL.
+	@model_validator(mode="after")
+	def _validate_storage_backend(self) -> "Settings":
+		backend = (self.STORAGE_BACKEND or "azure").strip().lower()
+		if backend not in ("azure", "r2"):
+			raise ValueError(f"STORAGE_BACKEND must be 'azure' or 'r2', got {self.STORAGE_BACKEND!r}")
+		self.STORAGE_BACKEND = backend
+		if backend == "r2":
+			# Fail at startup, not on the first upload: a half-configured R2 switch
+			# must never boot and start handing out URLs for files it cannot write.
+			missing = [
+				name for name in ("R2_ENDPOINT", "R2_BUCKET", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "CDN_BASE_URL")
+				if not (getattr(self, name) or "").strip()
+			]
+			if missing:
+				raise ValueError(f"STORAGE_BACKEND=r2 requires: {', '.join(missing)}")
+		return self
 
-		AZURE_BLOB_BASE_URL supports a comma-separated list for multiple storage
-		accounts.  Duplicates and empty strings are removed automatically.
-		"""
+	@staticmethod
+	def _split_base_urls(value: str) -> list[str]:
 		urls: list[str] = []
-		for raw in self.AZURE_BLOB_BASE_URL.split(","):
+		for raw in (value or "").split(","):
 			url = raw.strip().rstrip("/")
 			if url and url not in urls:
+				urls.append(url)
+		return urls
+
+	def legacy_cdn_base_urls(self) -> list[str]:
+		"""Former CDN hosts whose files now live behind CDN_BASE_URL at the same path."""
+		current = (self.CDN_BASE_URL or "").rstrip("/")
+		return [u for u in self._split_base_urls(self.CDN_LEGACY_BASE_URLS) if u != current]
+
+	def all_blob_base_urls(self) -> list[str]:
+		"""Return every base URL that should be rewritten to the CDN URL.
+
+		AZURE_BLOB_BASE_URL supports a comma-separated list for multiple storage
+		accounts; CDN_LEGACY_BASE_URLS adds former CDN hosts after a storage move.
+		Duplicates and empty strings are removed automatically.
+		"""
+		urls = self._split_base_urls(self.AZURE_BLOB_BASE_URL)
+		for url in self.legacy_cdn_base_urls():
+			if url not in urls:
 				urls.append(url)
 		return urls
 

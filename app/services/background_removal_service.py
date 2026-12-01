@@ -5,7 +5,6 @@ import uuid
 from typing import Optional
 
 import httpx
-from azure.storage.blob import ContentSettings
 from fastapi import HTTPException, UploadFile, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,20 +22,8 @@ class BackgroundRemovalService:
         self._external_url = "http://74.225.198.112:8000/remove"
 
     def _upload_to_blob(self, file_stream: io.BytesIO, filename: str) -> str:
-        """Upload a stream to blob storage under the dev container and return URL."""
-        client = storage_service._get_blob_service_client()  # type: ignore[attr-defined]
-        container = "dev"
-        container_client = client.get_container_client(container)
-        if not container_client.exists():
-            container_client.create_container()
-
-        blob_client = client.get_blob_client(container=container, blob=filename)
-        blob_client.upload_blob(
-            file_stream,
-            overwrite=True,
-            content_settings=ContentSettings(content_type="image/png"),
-        )
-        return blob_client.url
+        """Upload a stream to object storage under the dev container and return URL."""
+        return storage_service.upload_raw_blob("dev", filename, "image/png", file_stream)
 
     async def process(
         self,
