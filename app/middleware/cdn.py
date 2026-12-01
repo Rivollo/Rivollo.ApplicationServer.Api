@@ -37,10 +37,10 @@ from app.core.config import settings
 class BlobToCdnMiddleware:
     """Pure ASGI middleware — rewrites Azure Blob URLs to CDN URLs in JSON responses.
 
-    Supports multiple storage accounts: configure AZURE_BLOB_BASE_URL for the
-    primary account and AZURE_BLOB_BASE_URLS (comma-separated) for any additional
-    accounts.  All matching blob URLs in every JSON response are replaced with the
-    single CDN base URL.
+    Supports multiple storage accounts: AZURE_BLOB_BASE_URL takes a
+    comma-separated list. After a storage move (Azure -> R2), CDN_LEGACY_BASE_URLS
+    lists the former CDN host(s), whose stored URLs are rewritten too. All matching
+    base URLs in every JSON response are replaced with the single CDN base URL.
     """
 
     def __init__(self, app: Callable) -> None:

@@ -51,6 +51,40 @@ class USDZTriggerService:
             and settings.AZURE_JOB_IMAGE
         )
 
+    @staticmethod
+    def _job_env() -> list[dict]:
+        """The converter's env. A template override REPLACES the job's env list,
+        so everything the converter needs must be listed here.
+
+        With STORAGE_BACKEND=r2 the converter writes the USDZ to R2 and reads the
+        GLB from the R2 CDN, so it also gets the R2 settings and this API's CDN
+        base. The two R2 keys come from job secrets ``r2accesskeyid`` and
+        ``r2secretaccesskey``, which must exist on the job before switching
+        (a secretRef to a missing secret fails the start). Non-secret values are
+        passed inline from this API's settings so the two can't drift apart.
+        """
+        env: list[dict] = [
+            {"name": "STORAGE_CONTAINER",          "secretRef": "storagecontainer"},
+            {"name": "AZURE_BLOB_BASE_URL",        "secretRef": "azureblobbaseurl"},
+            {"name": "AZURE_STORAGE_CONN_STRING",  "secretRef": "azurestoragconnectionstring"},
+            {"name": "BLENDER_BIN",                "secretRef": "blenderbin"},
+            {"name": "DATABASE_URL",               "secretRef": "databaseurl"},
+            {"name": "BAKE_RESOLUTION",            "secretRef": "bakeresolution"},
+        ]
+        if settings.STORAGE_BACKEND != "r2":
+            env.insert(4, {"name": "CDN_BASE_URL", "secretRef": "cdnbaseurl"})
+            return env
+        env += [
+            {"name": "CDN_BASE_URL",          "value": settings.CDN_BASE_URL or ""},
+            {"name": "CDN_LEGACY_BASE_URLS",  "value": settings.CDN_LEGACY_BASE_URLS or ""},
+            {"name": "STORAGE_BACKEND",       "value": "r2"},
+            {"name": "R2_ENDPOINT",           "value": settings.R2_ENDPOINT or ""},
+            {"name": "R2_BUCKET",             "value": settings.R2_BUCKET or ""},
+            {"name": "R2_ACCESS_KEY_ID",      "secretRef": "r2accesskeyid"},
+            {"name": "R2_SECRET_ACCESS_KEY",  "secretRef": "r2secretaccesskey"},
+        ]
+        return env
+
     def _trigger_sync(
         self,
         glb_blob_url: str,
@@ -95,15 +129,7 @@ class USDZTriggerService:
                     # memory must be exactly 2x cpu.
                     "resources": {"cpu": 4.0, "memory": "8Gi"},
                     "args": args,
-                    "env": [
-                        {"name": "STORAGE_CONTAINER",          "secretRef": "storagecontainer"},
-                        {"name": "AZURE_BLOB_BASE_URL",        "secretRef": "azureblobbaseurl"},
-                        {"name": "AZURE_STORAGE_CONN_STRING",  "secretRef": "azurestoragconnectionstring"},
-                        {"name": "BLENDER_BIN",                "secretRef": "blenderbin"},
-                        {"name": "CDN_BASE_URL",               "secretRef": "cdnbaseurl"},
-                        {"name": "DATABASE_URL",               "secretRef": "databaseurl"},
-                        {"name": "BAKE_RESOLUTION",            "secretRef": "bakeresolution"},
-                    ],
+                    "env": self._job_env(),
                 }
             ]
         }
