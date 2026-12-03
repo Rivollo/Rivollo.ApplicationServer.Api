@@ -67,6 +67,10 @@ class PlanPrice(Base):
     ai_credit_limit: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
     currency: Mapped[str] = mapped_column(String(3), nullable=False, server_default="INR")
     razorpay_plan_id: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    # PayPal billing plan id ("P-..."). Set on USD rows that are sold through
+    # PayPal; the price PayPal charges is the one on that plan, so it must
+    # match price_inr on this row.
+    paypal_plan_id: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     description: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     trial_period_days: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
     isactive: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="true")

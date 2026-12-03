@@ -23,7 +23,7 @@ from typing import Any, Optional
 
 import httpx
 from fastapi import HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -472,7 +472,11 @@ async def cancel_subscription(
                 SubscriptionStatus.ACTIVE,
                 SubscriptionStatus.PAST_DUE,
             ]),
-            Subscription.razorpay_subscription_id.isnot(None),
+            # Paid = billed by a gateway. The free-plan row has neither id.
+            or_(
+                Subscription.razorpay_subscription_id.isnot(None),
+                Subscription.paypal_subscription_id.isnot(None),
+            ),
         )
     )
     subscription = result.scalar_one_or_none()
@@ -481,6 +485,17 @@ async def cancel_subscription(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="No active subscription found to cancel.",
+        )
+
+    # Billed through PayPal: cancel there. Everything below is Razorpay's API.
+    if subscription.paypal_subscription_id:
+        from app.services.paypal_subscription_service import cancel_paypal_subscription
+
+        return await cancel_paypal_subscription(
+            db,
+            subscription=subscription,
+            user_id=user_id,
+            cancel_at_cycle_end=cancel_at_cycle_end,
         )
 
     rz_subscription_id = subscription.razorpay_subscription_id
