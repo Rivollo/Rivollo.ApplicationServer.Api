@@ -21,6 +21,7 @@ from fastapi import Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.core.geo import INR, USD, currency_for_country, resolve_display_country
 from app.database.subscription_repo import SubscriptionRepository
 from app.models.models import User
@@ -214,7 +215,13 @@ def _usd_periods(rows: dict[str, PlanPrice]) -> list[PricingPeriod]:
                 amount_minor=to_minor_units(row.price_inr, USD),
                 formatted=format_money(to_minor_units(row.price_inr, USD), USD),
                 ai_credits=row.ai_credit_limit,
-                available=bool(row.razorpay_plan_id),
+                # Purchasable only when the gateway that will charge it has a
+                # plan for this row.
+                available=bool(
+                    row.paypal_plan_id
+                    if settings.usd_gateway() == "paypal"
+                    else row.razorpay_plan_id
+                ),
             )
         )
     return periods
@@ -357,7 +364,9 @@ async def get_pricing(
 
     # A customer who has already paid for a subscription cannot redeem the
     # new-customer intro promo, so it must not be advertised to them.
-    promo_ineligible = currency != USD or (
+    # Nor is it advertised where USD is sold through PayPal: PayPal charges the
+    # price on its billing plan, so a promo could be shown but never applied.
+    promo_ineligible = currency != USD or settings.usd_gateway() == "paypal" or (
         current_user is not None
         and await usd_promo_service.has_prior_paid_subscription(db, current_user.id)
     )
@@ -371,6 +380,7 @@ async def get_pricing(
         currency_symbol=CURRENCY_SYMBOLS.get(currency, ""),
         country=country,
         currency_locked=currency_locked,
+        checkout_gateway=settings.usd_gateway() if currency == USD else "razorpay",
         tax_note=USD_TAX_NOTE if currency == USD else INR_TAX_NOTE,
         tiers=tiers,
     )
