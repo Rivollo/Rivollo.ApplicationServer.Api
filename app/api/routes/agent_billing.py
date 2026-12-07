@@ -25,7 +25,11 @@ from app.schemas.agent_billing import (
     AgentUsageItem,
     AgentUsageListResponse,
 )
-from app.services.agent_billing.hold_service import AgentHoldService, HoldState
+from app.services.agent_billing.hold_service import (
+    AgentHoldService,
+    HoldState,
+    is_free_message,
+)
 from app.services.agent_billing.pricing_service import LlmCallUsage
 from app.services.agent_billing.settle_service import AgentSettleService
 from app.services.agent_billing.usage_service import MAX_PAGE_SIZE, AgentUsageService
@@ -41,6 +45,8 @@ def _hold_fields(hold: HoldState) -> dict:
         "max_credits": hold.max_credits,
         "available_credits": hold.available_credits,
         "expires_at": hold.expires_at,
+        "free_message": hold.free_message,
+        "free_messages_remaining": hold.free_messages_remaining,
     }
 
 
@@ -75,13 +81,18 @@ async def list_agent_usage(
             mode=row.mode,
             status=row.status,
             credits_charged=row.credits_charged,
+            is_free=is_free_message(row),
             created_at=row.created_date,
             settled_at=row.settled_at,
         )
         for row in page.items
     ]
     response = AgentUsageListResponse(
-        items=items, total=page.total, limit=page.limit, offset=page.offset
+        items=items,
+        total=page.total,
+        limit=page.limit,
+        offset=page.offset,
+        free_messages_remaining=page.free_messages_remaining,
     )
     return api_success(response.model_dump(mode="json"))
 

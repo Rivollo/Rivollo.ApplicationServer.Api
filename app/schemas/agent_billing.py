@@ -45,9 +45,16 @@ class AgentHoldResponse(BaseModel):
     credits_held: int
     max_credits: int = Field(..., description="The most one message can cost.")
     available_credits: Optional[int] = Field(
-        ..., description="Credits left after this hold; null on an unlimited plan."
+        ..., description="Credits left after this hold; null on an unlimited plan or a free message."
     )
     expires_at: datetime
+    free_message: bool = Field(
+        default=False, description="True when this message is one of the free plan's free messages."
+    )
+    free_messages_remaining: Optional[int] = Field(
+        default=None,
+        description="Free messages left after this one; null when the seller is not on the free plan.",
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -103,6 +110,7 @@ class AgentUsageItem(BaseModel):
     mode: Optional[str]
     status: Literal["holding", "settled", "released", "expired"]
     credits_charged: int
+    is_free: bool = Field(default=False, description="One of the free plan's free messages.")
     created_at: datetime
     settled_at: Optional[datetime]
 
@@ -112,3 +120,7 @@ class AgentUsageListResponse(BaseModel):
     total: int
     limit: int
     offset: int
+    free_messages_remaining: Optional[int] = Field(
+        default=None,
+        description="Free messages the seller has left; null when not on the free plan.",
+    )

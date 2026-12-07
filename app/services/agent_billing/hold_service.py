@@ -27,6 +27,16 @@ credits. Settling takes the same lock in the same order.
 Refusing to OPEN is an HTTP error (the portal shows it before anything runs).
 Refusing to EXTEND is a normal result (``granted=False`` with a reason): the
 agent expects it and stops gracefully.
+
+Free messages (product decision, 2026-12-07): a seller on the free plan gets
+AGENT_FREE_MESSAGES messages at no charge, once per account. A free message
+skips the credit check, is recorded with multiplier 0 (billed at zero — that is
+how settle recognises it, and its hold is not subtracted from real credits),
+and still records its tokens and cost. The allowance is counted live from
+tbl_agent_usage (repo.count_used_messages) under the licence lock, so there is
+no counter to drift and two messages cannot both take the last free one. Once
+it is used up the seller needs credits like anyone else; a free plan has none,
+so the refusal tells them to upgrade.
 """
 
 from __future__ import annotations
@@ -45,10 +55,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.database.agent_billing_repo import agent_billing_repository as repo
 from app.models.agent_billing import AgentUsage
+from app.services.licensing_service import LicensingService
 
 logger = logging.getLogger(__name__)
 
 STATUS_HOLDING = "holding"
+FREE_PLAN_CODE = "free"
+# Recorded on a free message's row: billed at zero.
+FREE_MULTIPLIER = Decimal(0)
 
 # Extension refusals the agent turns into a message to the seller.
 REASON_INSUFFICIENT_CREDITS = "insufficient_credits"
@@ -62,6 +76,20 @@ NO_CREDITS_DETAIL = (
 )
 HOLD_NOT_FOUND_DETAIL = "Credit hold not found."
 HOLD_CLOSED_DETAIL = "This credit hold is no longer open."
+
+
+def free_messages_used_detail(allowance: int) -> str:
+    """The refusal a free-plan seller sees once the free messages are used."""
+    noun = "message" if allowance == 1 else "messages"
+    return (
+        f"You've used your {allowance} free AI Assistant {noun}. "
+        "Upgrade your plan to keep using the AI Assistant."
+    )
+
+
+def is_free_message(usage: AgentUsage) -> bool:
+    """True for a message opened as a free one (recorded with multiplier 0)."""
+    return usage.multiplier is not None and Decimal(usage.multiplier) == FREE_MULTIPLIER
 
 
 def _utcnow() -> datetime:
@@ -79,9 +107,15 @@ class HoldState:
     hold_key: str
     credits_held: int
     max_credits: int
-    # Credits the seller can still use after this hold; None = unlimited plan.
+    # Credits the seller can still use after this hold; None = unlimited plan
+    # or a free message.
     available_credits: Optional[int]
     expires_at: datetime
+    # True when this message is one of the free-plan free messages.
+    free_message: bool = False
+    # Free messages left after this one; None = not on the free plan (or the
+    # allowance is off).
+    free_messages_remaining: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -116,14 +150,35 @@ class AgentHoldService:
         return max(int(limit) - used - held, 0)
 
     @staticmethod
-    def _state(usage: AgentUsage, available: Optional[int]) -> HoldState:
+    def _state(
+        usage: AgentUsage,
+        available: Optional[int],
+        free_messages_remaining: Optional[int] = None,
+    ) -> HoldState:
         return HoldState(
             hold_key=usage.hold_key,
             credits_held=int(usage.credits_held),
             max_credits=int(usage.max_credits),
             available_credits=available,
             expires_at=usage.expires_at,
+            free_message=is_free_message(usage),
+            free_messages_remaining=free_messages_remaining,
         )
+
+    @staticmethod
+    async def free_messages_remaining(
+        db: AsyncSession, user_id: uuid.UUID, now: Optional[datetime] = None
+    ) -> Optional[int]:
+        """Free messages a free-plan seller has left; None when the seller is
+        not on the free plan or the allowance is off. Opening a hold calls this
+        under the licence lock."""
+        allowance = int(settings.AGENT_FREE_MESSAGES)
+        if allowance <= 0:
+            return None
+        if await LicensingService.get_user_plan_code(db, user_id) != FREE_PLAN_CODE:
+            return None
+        used = await repo.count_used_messages(db, user_id, now or _utcnow())
+        return max(allowance - used, 0)
 
     # ------------------------------------------------------------------ #
     # Open
@@ -153,10 +208,21 @@ class AgentHoldService:
             await db.rollback()
             raise HTTPException(status.HTTP_400_BAD_REQUEST, detail=NO_PLAN_DETAIL)
 
-        available = await AgentHoldService._available(db, license_obj, user_id, now)
-        if available is not None and available <= 0:
-            await db.rollback()
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, detail=NO_CREDITS_DETAIL)
+        # Free-plan allowance first, counted under the licence lock just taken.
+        free_left = await AgentHoldService.free_messages_remaining(db, user_id, now)
+        free = bool(free_left)  # None (not free plan) or 0 (used up) -> paid path
+
+        available: Optional[int] = None
+        if not free:
+            available = await AgentHoldService._available(db, license_obj, user_id, now)
+            if available is not None and available <= 0:
+                await db.rollback()
+                detail = (
+                    free_messages_used_detail(int(settings.AGENT_FREE_MESSAGES))
+                    if free_left == 0
+                    else NO_CREDITS_DETAIL
+                )
+                raise HTTPException(status.HTTP_400_BAD_REQUEST, detail=detail)
 
         usage = AgentUsage(
             hold_key=secrets.token_urlsafe(24),
@@ -169,7 +235,9 @@ class AgentHoldService:
             credits_held=chunk,
             credits_charged=0,
             max_credits=max_credits,
-            multiplier=Decimal(str(settings.AGENT_BILLING_MULTIPLIER)),
+            multiplier=(
+                FREE_MULTIPLIER if free else Decimal(str(settings.AGENT_BILLING_MULTIPLIER))
+            ),
             credit_usd_value=Decimal(str(settings.AGENT_CREDIT_USD_VALUE)),
             expires_at=now + timedelta(minutes=int(settings.AGENT_HOLD_TTL_MINUTES)),
             created_by=user_id,
@@ -177,8 +245,10 @@ class AgentHoldService:
         repo.add_usage(db, usage)
         await db.commit()
 
+        if free:
+            return AgentHoldService._state(usage, None, free_messages_remaining=free_left - 1)
         remaining = None if available is None else max(available - chunk, 0)
-        return AgentHoldService._state(usage, remaining)
+        return AgentHoldService._state(usage, remaining, free_messages_remaining=free_left)
 
     # ------------------------------------------------------------------ #
     # Extend

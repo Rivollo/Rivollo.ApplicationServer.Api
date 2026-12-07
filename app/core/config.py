@@ -487,6 +487,16 @@ class Settings(BaseSettings):
 		default=30,
 		description="Minutes after which an unsettled credit hold is released.",
 	)
+	# Free-plan sellers get this many AI Assistant messages at no charge, once
+	# per account (not per month). After that a message needs credits like any
+	# other, which a free plan does not include, so the seller must upgrade.
+	# A free message is recorded with multiplier 0 (billed at zero). A message
+	# that failed does not use one up. 0 turns the allowance off.
+	AGENT_FREE_MESSAGES: int = Field(
+		default=5,
+		ge=0,
+		description="Free AI Assistant messages per free-plan account (0 = none).",
+	)
 	# Shared secret the 3D Agent sends as X-Agent-Usage-Key on the internal
 	# hold-extend / settle endpoints. Empty = those endpoints refuse every call.
 	AGENT_USAGE_KEY: str = Field(
