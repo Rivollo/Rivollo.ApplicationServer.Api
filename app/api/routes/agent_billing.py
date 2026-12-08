@@ -61,6 +61,7 @@ async def open_agent_hold(body: AgentHoldCreateRequest, current_user: CurrentUse
         session_id=body.session_id,
         agent_model_id=body.agent_model_id,
         mode=body.mode,
+        prompt=body.prompt,
     )
     return api_success(AgentHoldResponse(**_hold_fields(hold)).model_dump(mode="json"))
 
