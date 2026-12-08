@@ -31,7 +31,9 @@ from app.services.agent_billing import settle_service as settle_module
 from app.services.agent_billing.hold_service import (
     FREE_MULTIPLIER,
     NO_CREDITS_DETAIL,
+    PROMPT_MAX_CHARS,
     AgentHoldService,
+    clean_prompt,
     free_messages_used_detail,
     is_free_message,
 )
@@ -345,6 +347,72 @@ def test_open_hold_refusal_reaches_the_portal(monkeypatch, api):
 
     assert response.status_code == 400
     assert "free AI Assistant messages" in response.text
+
+
+# --------------------------------------------------------------------------- #
+# The seller's prompt (stored, never returned)
+# --------------------------------------------------------------------------- #
+async def test_prompt_is_stored_on_the_message(monkeypatch):
+    b = Billing(monkeypatch, plan="free")
+    await AgentHoldService.open_hold(_db(), USER, session_id="s-1", prompt="  make the legs wooden  ")
+    assert b.added[0].prompt == "make the legs wooden"
+    assert b.added[0].session_id == "s-1"
+
+
+async def test_prompt_is_optional(monkeypatch):
+    b = Billing(monkeypatch, plan="free")
+    await AgentHoldService.open_hold(_db(), USER)
+    assert b.added[0].prompt is None
+
+
+def test_clean_prompt():
+    assert clean_prompt(None) is None
+    assert clean_prompt("   ") is None
+    assert clean_prompt("a\x00b") == "ab"
+    long = "x" * (PROMPT_MAX_CHARS + 500)
+    assert clean_prompt(long) == "x" * PROMPT_MAX_CHARS
+
+
+async def test_refused_message_stores_nothing(monkeypatch):
+    b = Billing(monkeypatch, plan="free", used_messages=5)
+    with pytest.raises(HTTPException):
+        await AgentHoldService.open_hold(_db(), USER, prompt="hello")
+    assert b.added == []
+
+
+def test_api_accepts_prompt_and_never_returns_it(monkeypatch, api):
+    b = Billing(monkeypatch, plan="free")
+    response = api.post("/agent/holds", json={"session_id": "s-1", "prompt": "make it blue"})
+
+    assert response.status_code == 201
+    assert b.added[0].prompt == "make it blue"
+    assert "prompt" not in response.json()["data"]
+    assert "make it blue" not in response.text
+
+
+def test_api_cuts_a_long_prompt_instead_of_refusing(monkeypatch, api):
+    b = Billing(monkeypatch, plan="free")
+    response = api.post("/agent/holds", json={"prompt": "y" * 20_000})
+    assert response.status_code == 201
+    assert len(b.added[0].prompt) == PROMPT_MAX_CHARS
+
+
+def test_api_rejects_an_absurd_prompt(monkeypatch, api):
+    Billing(monkeypatch, plan="free")
+    response = api.post("/agent/holds", json={"prompt": "z" * 100_001})
+    assert response.status_code == 422
+
+
+def test_usage_list_never_returns_prompts(monkeypatch, api):
+    Billing(monkeypatch, plan="free", used_messages=1)
+    row = _usage(free=True)
+    row.prompt = "secret prompt text"
+    monkeypatch.setattr(agent_billing_repository, "list_usage_for_user", AsyncMock(return_value=[row]))
+    monkeypatch.setattr(agent_billing_repository, "count_usage_for_user", AsyncMock(return_value=1))
+
+    response = api.get("/agent/usage")
+    assert response.status_code == 200
+    assert "secret prompt text" not in response.text
 
 
 def test_usage_list_reports_free_messages(monkeypatch, api):

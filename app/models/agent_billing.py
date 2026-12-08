@@ -121,6 +121,9 @@ class AgentUsage(UUIDMixin, AuditMixin, Base):
     credit_usd_value: Mapped[Optional[Decimal]] = mapped_column(Numeric(10, 6))
 
     error: Mapped[Optional[str]] = mapped_column(Text)
+    # What the seller typed, sent by the portal with the hold. Internal only —
+    # never returned by an API — and cleared by the account purge.
+    prompt: Mapped[Optional[str]] = mapped_column(Text)
 
     expires_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
     settled_at: Mapped[Optional[datetime]] = mapped_column(TIMESTAMP(timezone=True))

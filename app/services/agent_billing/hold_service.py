@@ -63,6 +63,8 @@ STATUS_HOLDING = "holding"
 FREE_PLAN_CODE = "free"
 # Recorded on a free message's row: billed at zero.
 FREE_MULTIPLIER = Decimal(0)
+# Longest prompt stored; anything longer is cut, never refused.
+PROMPT_MAX_CHARS = 10_000
 
 # Extension refusals the agent turns into a message to the seller.
 REASON_INSUFFICIENT_CREDITS = "insufficient_credits"
@@ -85,6 +87,16 @@ def free_messages_used_detail(allowance: int) -> str:
         f"You've used your {allowance} free AI Assistant {noun}. "
         "Upgrade your plan to keep using the AI Assistant."
     )
+
+
+def clean_prompt(prompt: Optional[str]) -> Optional[str]:
+    """The prompt as stored: surrounding whitespace removed, cut to
+    PROMPT_MAX_CHARS, and None when nothing is left. NUL characters are
+    dropped because PostgreSQL text cannot hold them."""
+    if prompt is None:
+        return None
+    text = prompt.replace("\x00", "").strip()
+    return text[:PROMPT_MAX_CHARS] or None
 
 
 def is_free_message(usage: AgentUsage) -> bool:
@@ -192,12 +204,15 @@ class AgentHoldService:
         session_id: Optional[str] = None,
         agent_model_id: Optional[str] = None,
         mode: Optional[str] = None,
+        prompt: Optional[str] = None,
     ) -> HoldState:
         """Start a message: hold its first chunk. Raises 400 when the seller has
         no credits left, 404 when agent billing is disabled. Commits.
 
         One credit is enough to start: the hold may be larger than the balance
-        (see "Overdraft" in the module docstring)."""
+        (see "Overdraft" in the module docstring). ``prompt`` (what the seller
+        typed) is stored on the row as given, cut to PROMPT_MAX_CHARS; a
+        refused message creates no row, so its prompt is not stored."""
         AgentHoldService.require_enabled()
         now = _utcnow()
         max_credits = int(settings.AGENT_MAX_CREDITS_PER_MESSAGE)
@@ -231,6 +246,7 @@ class AgentHoldService:
             session_id=session_id,
             agent_model_id=agent_model_id,
             mode=mode,
+            prompt=clean_prompt(prompt),
             status=STATUS_HOLDING,
             credits_held=chunk,
             credits_charged=0,
