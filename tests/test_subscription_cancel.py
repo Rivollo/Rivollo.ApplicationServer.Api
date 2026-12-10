@@ -52,6 +52,8 @@ def _subscription(*, cancel_at_period_end=False, period_end=None, start_at=None)
         id=uuid.uuid4(),
         user_id=uuid.uuid4(),
         razorpay_subscription_id="sub_ABC123",
+        # Billed by Razorpay, so the PayPal branch of cancel is not taken.
+        paypal_subscription_id=None,
         status=SubscriptionStatus.ACTIVE,
         current_period_end=period_end
         or datetime.now(timezone.utc) + timedelta(days=12),

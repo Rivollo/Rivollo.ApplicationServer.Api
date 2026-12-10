@@ -17,10 +17,11 @@ Design decisions:
       in (``_status_is``), reads plain columns rather than model objects so an
       oddly-cased row cannot break the run, and writes the value the rest of
       the app expects.
-    - Asks Razorpay before ending a subscription it is still billing. A missed
-      or late renewal webhook leaves current_period_end in the past for a
-      customer who has paid; cancelling on our clock alone would take their
-      plan away. See ``decide_expiry``.
+    - Asks the gateway (Razorpay or PayPal, whichever bills it) before ending
+      a subscription it is still billing. A missed or late renewal webhook
+      leaves current_period_end in the past for a customer who has paid;
+      cancelling on our clock alone would take their plan away. See
+      ``decide_expiry``.
     - Idempotent — a subscription this job cancels is no longer ACTIVE, so the
       next run skips it.
 """
@@ -150,6 +151,57 @@ async def fetch_gateway_subscription(rz_subscription_id: str) -> tuple[Optional[
             exc_info=True,
         )
         return None, True
+
+
+# PayPal's subscription statuses, in the vocabulary decide_expiry reads.
+_PAYPAL_STATUS = {
+    "ACTIVE": "active",
+    "APPROVED": "authenticated",
+    "APPROVAL_PENDING": "authenticated",
+    "SUSPENDED": "halted",
+    "CANCELLED": "cancelled",
+    "EXPIRED": "expired",
+}
+
+
+def normalise_paypal_subscription(entity: dict) -> dict:
+    """A PayPal subscription in the shape decide_expiry and
+    _extend_from_gateway read: ``status``, and ``current_start`` /
+    ``current_end`` as unix timestamps. The paid period runs from the last
+    payment to the next billing time."""
+    from app.integrations.paypal.client import parse_time
+
+    billing = entity.get("billing_info") or {}
+    start = parse_time((billing.get("last_payment") or {}).get("time")) or parse_time(
+        entity.get("start_time")
+    )
+    end = parse_time(billing.get("next_billing_time"))
+    return {
+        "status": _PAYPAL_STATUS.get(str(entity.get("status")), "unknown"),
+        "current_start": int(start.timestamp()) if start else None,
+        "current_end": int(end.timestamp()) if end else None,
+    }
+
+
+async def fetch_paypal_subscription(
+    paypal_subscription_id: str,
+) -> tuple[Optional[dict], bool]:
+    """PayPal's view of a subscription, normalised: ``(entity, lookup_failed)``
+    with the same meaning as fetch_gateway_subscription. Never raises."""
+    from app.integrations.paypal import client as paypal
+
+    if not paypal.is_configured():
+        return None, False
+    try:
+        entity = await paypal.get_subscription(paypal_subscription_id)
+    except Exception:
+        logger.warning(
+            "Deactivation job: could not read pp_sub_id=%s from PayPal",
+            paypal_subscription_id,
+            exc_info=True,
+        )
+        return None, True
+    return (normalise_paypal_subscription(entity), False) if entity else (None, False)
 
 
 class SubscriptionDeactivationService:
@@ -315,6 +367,7 @@ class SubscriptionDeactivationService:
                     Subscription.id,
                     Subscription.user_id,
                     Subscription.razorpay_subscription_id,
+                    Subscription.paypal_subscription_id,
                     Subscription.cancel_at_period_end,
                     Subscription.current_period_end,
                 )
@@ -339,19 +392,28 @@ class SubscriptionDeactivationService:
                 subscription_id,
                 user_id,
                 rz_subscription_id,
+                paypal_subscription_id,
                 cancel_at_period_end,
                 period_end,
             ) in expired:
                 gateway: Optional[dict] = None
                 lookup_failed = False
-                if rz_subscription_id and not cancel_at_period_end:
+                if cancel_at_period_end:
+                    pass  # ends on the promised date; nothing to ask
+                elif paypal_subscription_id:
+                    gateway, lookup_failed = await fetch_paypal_subscription(
+                        paypal_subscription_id
+                    )
+                elif rz_subscription_id:
                     gateway, lookup_failed = await fetch_gateway_subscription(
                         rz_subscription_id
                     )
 
                 decision = decide_expiry(
                     period_end=period_end,
-                    has_gateway_subscription=bool(rz_subscription_id),
+                    has_gateway_subscription=bool(
+                        rz_subscription_id or paypal_subscription_id
+                    ),
                     cancel_at_period_end=bool(cancel_at_period_end),
                     gateway=gateway,
                     gateway_lookup_failed=lookup_failed,
@@ -364,11 +426,11 @@ class SubscriptionDeactivationService:
                     )
                     extended += 1
                     logger.warning(
-                        "Deactivation job: subscription %s (rz_sub_id=%s) was past its "
-                        "period end but Razorpay shows it paid until %s — period taken "
-                        "from Razorpay (a renewal webhook was missed).",
+                        "Deactivation job: subscription %s (gateway id %s) was past its "
+                        "period end but its gateway shows it paid until %s — period "
+                        "taken from the gateway (a renewal webhook was missed).",
                         subscription_id,
-                        rz_subscription_id,
+                        paypal_subscription_id or rz_subscription_id,
                         new_end,
                     )
                 elif decision == EXPIRY_WAIT:
