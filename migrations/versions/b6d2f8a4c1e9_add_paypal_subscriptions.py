@@ -1,7 +1,7 @@
 """add PayPal ids to subscriptions and plan prices
 
 Revision ID: b6d2f8a4c1e9
-Revises: f3c7a9e2b1d4
+Revises: b8e1d4a7c3f2
 Create Date: 2026-11-27 00:00:00.000000
 
 Customers outside India can be billed through PayPal instead of Razorpay
@@ -30,7 +30,7 @@ import sqlalchemy as sa
 
 # revision identifiers, used by Alembic.
 revision: str = "b6d2f8a4c1e9"
-down_revision: Union[str, Sequence[str], None] = "f3c7a9e2b1d4"
+down_revision: Union[str, Sequence[str], None] = "b8e1d4a7c3f2"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
