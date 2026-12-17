@@ -72,9 +72,17 @@ def _check_credentials() -> None:
 
 
 async def _load_usd_plan(
-    db: AsyncSession, plan_code: str, billing_interval: str
+    db: AsyncSession,
+    plan_code: str,
+    billing_interval: str,
+    *,
+    plan_id_field: str = "razorpay_plan_id",
 ) -> tuple[Plan, PlanPrice]:
     """Resolve the tier and its USD price, or fail.
+
+    ``plan_id_field`` names the gateway plan the caller is about to charge
+    through — ``razorpay_plan_id`` here, ``paypal_plan_id`` for the PayPal
+    checkout — and the row must have it.
 
     Never falls through to a default. An unknown tier is a 400, not a silent
     downgrade to Pro monthly — a customer must never be charged for a plan they
@@ -107,7 +115,7 @@ async def _load_usd_plan(
             detail=f"Plan '{plan_code}' is not available in USD for {billing_interval} billing.",
         )
 
-    if not plan_price.razorpay_plan_id:
+    if not getattr(plan_price, plan_id_field):
         # Never fall back to an INR plan — that would charge a foreign customer
         # in rupees.
         raise HTTPException(
@@ -214,6 +222,15 @@ async def create_usd_subscription(
     header a caller could set.
     """
     _check_credentials()
+
+    # Where USD is sold through PayPal, this Razorpay checkout is closed:
+    # otherwise a stale client could still start the checkout that environment
+    # has moved away from.
+    if settings.usd_gateway() == "paypal":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="USD subscriptions are paid through PayPal. Please refresh and try again.",
+        )
 
     # A running paid subscription must never be overwritten. This function
     # reuses the user's latest subscription row, so a second checkout used to

@@ -92,6 +92,12 @@ class PricingResponse(_CamelModel):
     country: Optional[str] = Field(
         None, description="Resolved ISO country code, or null when undetermined."
     )
+    checkout_gateway: Literal["razorpay", "paypal"] = Field(
+        "razorpay",
+        description="Which checkout the client must open for this visitor: INR "
+        "is always 'razorpay'; USD is 'paypal' where USD_GATEWAY=paypal. Display "
+        "data only — the server refuses a checkout on the wrong gateway.",
+    )
     currency_locked: bool = Field(
         False,
         description="True when the currency came from the user's existing "

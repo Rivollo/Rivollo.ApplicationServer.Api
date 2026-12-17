@@ -33,7 +33,7 @@ is ever rewritten.
 import uuid
 from typing import Optional
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.subscription import Subscription
@@ -58,7 +58,11 @@ async def get_locked_currency(
             Subscription.status.in_(PAID_STATUSES),
             # The free-plan row is ACTIVE and carries the default INR. Without
             # this, every account is locked to rupees at signup — see above.
-            Subscription.razorpay_subscription_id.isnot(None),
+            # A PayPal-billed subscription is a commitment too.
+            or_(
+                Subscription.razorpay_subscription_id.isnot(None),
+                Subscription.paypal_subscription_id.isnot(None),
+            ),
         )
         .order_by(Subscription.created_date.asc())
         .limit(1)

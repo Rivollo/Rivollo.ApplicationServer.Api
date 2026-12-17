@@ -67,7 +67,8 @@ async def has_prior_paid_subscription(db: AsyncSession, user_id: uuid.UUID) -> b
     counts every registered user as a returning customer — the intro promo is
     then advertised to nobody and rejected at checkout as "for new customers
     only" for everyone. Free rows and abandoned checkouts both leave
-    razorpay_subscription_id NULL; every path that charges a card sets it.
+    razorpay_subscription_id and paypal_subscription_id NULL; every path that
+    charges a card sets one of them.
     """
     result = await db.execute(
         select(func.count())
@@ -75,7 +76,11 @@ async def has_prior_paid_subscription(db: AsyncSession, user_id: uuid.UUID) -> b
         .where(
             Subscription.user_id == user_id,
             Subscription.status.in_(_PAID_STATUSES),
-            Subscription.razorpay_subscription_id.isnot(None),
+            # Billed by either gateway: a PayPal customer has paid too.
+            or_(
+                Subscription.razorpay_subscription_id.isnot(None),
+                Subscription.paypal_subscription_id.isnot(None),
+            ),
         )
     )
     return (result.scalar() or 0) > 0

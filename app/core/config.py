@@ -232,6 +232,29 @@ class Settings(BaseSettings):
 	# Webhook secret — must match the value set in Razorpay Dashboard → Settings → Webhooks
 	RAZORPAY_WEBHOOK_SECRET: str = Field(default="")
 
+	# --- PayPal (subscriptions for customers outside India) ----------------
+	# Which gateway a USD checkout uses: "razorpay" (the original USD path,
+	# Razorpay international) or "paypal". "razorpay" by default so nothing
+	# changes until an environment has its PayPal plans and credentials in
+	# place; set USD_GATEWAY=paypal there to switch. India always bills INR
+	# through Razorpay, whatever this says.
+	USD_GATEWAY: str = Field(default="razorpay")
+	# https://api-m.sandbox.paypal.com (sandbox) or https://api-m.paypal.com
+	# (live). No default on purpose: the deploy workflows skip an empty
+	# variable, and a forgotten one must leave PayPal switched off rather than
+	# point a dev environment at live PayPal.
+	PAYPAL_BASE_URL: str = Field(default="")
+	PAYPAL_CLIENT_ID: str = Field(default="")
+	PAYPAL_CLIENT_SECRET: str = Field(default="")
+	# The ID PayPal shows for the webhook (Developer Dashboard → the app →
+	# Webhooks). Needed to verify that an event really came from PayPal;
+	# empty = every webhook is refused.
+	PAYPAL_WEBHOOK_ID: str = Field(default="")
+
+	def usd_gateway(self) -> str:
+		"""'paypal' or 'razorpay' — anything unrecognised is 'razorpay'."""
+		return "paypal" if self.USD_GATEWAY.strip().lower() == "paypal" else "razorpay"
+
 	# Notification thresholds
 	QUOTA_NOTIFICATION_THRESHOLDS: str = Field(default="75,90,100")
 	SUBSCRIPTION_EXPIRY_REMINDER_DAYS: str = Field(default="5,1,0")

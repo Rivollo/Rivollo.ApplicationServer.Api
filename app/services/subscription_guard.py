@@ -38,7 +38,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Optional
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.subscription import Subscription
@@ -79,7 +79,12 @@ async def get_blocking_subscription(
         select(Subscription).where(
             Subscription.user_id == user_id,
             Subscription.status.in_(PAID_ACTIVE_STATUSES),
-            Subscription.razorpay_subscription_id.is_not(None),
+            # Billed by a gateway — Razorpay or PayPal. See the module
+            # docstring: the free-plan row has neither id.
+            or_(
+                Subscription.razorpay_subscription_id.is_not(None),
+                Subscription.paypal_subscription_id.is_not(None),
+            ),
         )
     )
 

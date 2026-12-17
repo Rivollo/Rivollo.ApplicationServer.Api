@@ -62,6 +62,14 @@ class Subscription(UUIDMixin, Base):
         String(255), nullable=True
     )
 
+    # PayPal subscription id ("I-..."), for a subscription billed through
+    # PayPal (customers outside India when USD_GATEWAY=paypal). A paid
+    # subscription has exactly one of this and razorpay_subscription_id; the
+    # free-plan row and an abandoned checkout have neither.
+    paypal_subscription_id: Mapped[Optional[str]] = mapped_column(
+        String(255), nullable=True
+    )
+
     # ── Currency-aware billing (additive; INR rows read correctly via defaults) ──
     # Locked at first subscription and never changed: a customer who subscribed
     # in USD keeps paying USD even when browsing from India, and vice versa.
