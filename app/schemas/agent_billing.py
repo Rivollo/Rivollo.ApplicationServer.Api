@@ -38,6 +38,13 @@ class AgentHoldCreateRequest(BaseModel):
     session_id: Optional[str] = Field(default=None, max_length=128, description="The agent chat session.")
     agent_model_id: Optional[str] = Field(default=None, max_length=128, description="The agent's model id (u-..., cut-...).")
     mode: Optional[AgentMode] = Field(default=None, description="The work mode the seller picked.")
+    # Internal only: stored for understanding how the assistant is used, never
+    # returned by any API. Longer text is cut to PROMPT_MAX_CHARS when saved,
+    # so a long message is never refused; the bound here only stops an
+    # absurd body.
+    prompt: Optional[str] = Field(
+        default=None, max_length=100_000, description="What the seller typed (stored, never returned)."
+    )
 
 
 class AgentHoldResponse(BaseModel):
@@ -45,9 +52,16 @@ class AgentHoldResponse(BaseModel):
     credits_held: int
     max_credits: int = Field(..., description="The most one message can cost.")
     available_credits: Optional[int] = Field(
-        ..., description="Credits left after this hold; null on an unlimited plan."
+        ..., description="Credits left after this hold; null on an unlimited plan or a free message."
     )
     expires_at: datetime
+    free_message: bool = Field(
+        default=False, description="True when this message is one of the free plan's free messages."
+    )
+    free_messages_remaining: Optional[int] = Field(
+        default=None,
+        description="Free messages left after this one; null when the seller is not on the free plan.",
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -103,6 +117,7 @@ class AgentUsageItem(BaseModel):
     mode: Optional[str]
     status: Literal["holding", "settled", "released", "expired"]
     credits_charged: int
+    is_free: bool = Field(default=False, description="One of the free plan's free messages.")
     created_at: datetime
     settled_at: Optional[datetime]
 
@@ -112,3 +127,7 @@ class AgentUsageListResponse(BaseModel):
     total: int
     limit: int
     offset: int
+    free_messages_remaining: Optional[int] = Field(
+        default=None,
+        description="Free messages the seller has left; null when not on the free plan.",
+    )

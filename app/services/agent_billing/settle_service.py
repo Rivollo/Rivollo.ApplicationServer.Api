@@ -13,6 +13,11 @@ Outcomes:
     failed     agent or LLM provider error   -> released, nothing charged
 A message that made no LLM call is released whatever the outcome.
 
+A free message (hold_service, "Free messages"; recorded with multiplier 0) is
+priced and recorded like any other but charged 0 credits and never touches the
+balance. It is ``settled`` when it ran (completed/stopped), so it uses up one of
+the free messages, and ``released`` when it failed, so it does not.
+
 Idempotent: settling a hold that is already settled or released returns the
 saved result and changes nothing, so the agent can safely retry.
 
@@ -43,6 +48,7 @@ from app.services.agent_billing.hold_service import (
     HOLD_NOT_FOUND_DETAIL,
     STATUS_HOLDING,
     AgentHoldService,
+    is_free_message,
 )
 from app.services.agent_billing.pricing_service import (
     AgentPricingService,
@@ -144,7 +150,9 @@ class AgentSettleService:
             await db.rollback()
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
 
-        charge = outcome in (OUTCOME_COMPLETED, OUTCOME_STOPPED) and cost.llm_calls > 0
+        ran = outcome in (OUTCOME_COMPLETED, OUTCOME_STOPPED) and cost.llm_calls > 0
+        free = is_free_message(usage)
+        charge = ran and not free
         credits = 0
         if charge:
             # The rates recorded when the hold was opened, not today's settings.
@@ -180,7 +188,8 @@ class AgentSettleService:
             )
             credits = 0
 
-        usage.status = STATUS_SETTLED if credits else STATUS_RELEASED
+        # A free message that ran is settled (at 0) so it uses up a free one.
+        usage.status = STATUS_SETTLED if (credits or (free and ran)) else STATUS_RELEASED
         usage.credits_charged = credits
         usage.cost_usd = quantize_cost(cost.cost_usd)
         usage.input_tokens = cost.input_tokens

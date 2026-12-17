@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
+from typing import Optional
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -24,6 +25,8 @@ class UsagePage:
     total: int
     limit: int
     offset: int
+    # Free messages left; None when the seller is not on the free plan.
+    free_messages_remaining: Optional[int] = None
 
 
 class AgentUsageService:
@@ -37,7 +40,14 @@ class AgentUsageService:
         offset = max(0, int(offset))
         items = await repo.list_usage_for_user(db, user_id, limit=limit, offset=offset)
         total = await repo.count_usage_for_user(db, user_id)
-        return UsagePage(items=items, total=total, limit=limit, offset=offset)
+        free_left = await AgentHoldService.free_messages_remaining(db, user_id)
+        return UsagePage(
+            items=items,
+            total=total,
+            limit=limit,
+            offset=offset,
+            free_messages_remaining=free_left,
+        )
 
 
 agent_usage_service = AgentUsageService()

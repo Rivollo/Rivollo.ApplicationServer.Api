@@ -10,7 +10,7 @@ import uuid
 from datetime import datetime
 from typing import Iterable, Optional
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.agent_billing import AgentUsage, LlmModelPrice
@@ -102,6 +102,29 @@ class AgentBillingRepository:
                 AgentUsage.user_id == user_id,
                 AgentUsage.status == "holding",
                 AgentUsage.expires_at > now,
+                # A free message (multiplier 0) is never charged, so its hold
+                # must not keep the seller's real credits blocked.
+                or_(AgentUsage.multiplier.is_(None), AgentUsage.multiplier != 0),
+            )
+        )
+        return int(result.scalar_one() or 0)
+
+    @staticmethod
+    async def count_used_messages(db: AsyncSession, user_id: uuid.UUID, now: datetime) -> int:
+        """Messages that count against the free-message allowance: every message
+        that ran or is running. A failed one (released) does not count, and
+        neither does an abandoned hold past its expiry that was never settled.
+        Call under the licence lock, so two messages cannot both take the last
+        free one."""
+        result = await db.execute(
+            select(func.count())
+            .select_from(AgentUsage)
+            .where(
+                AgentUsage.user_id == user_id,
+                or_(
+                    AgentUsage.status.in_(("settled", "expired")),
+                    and_(AgentUsage.status == "holding", AgentUsage.expires_at > now),
+                ),
             )
         )
         return int(result.scalar_one() or 0)
